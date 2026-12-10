@@ -1,0 +1,66 @@
+Part D: Encoder test (motor battery unplugged, Nano on USB)
+
+Keep the Serial Monitor or Plotter open and watch pos and orient.
+
+Restart, then turn both wheels forward by hand, one full turn.
+pos should go up by about 2 (1326 counts ÷ 630).
+If one wheel makes pos go down, flip that wheel's sign: ENC_L_SIGN or ENC_R_SIGN.
+Turn only the left wheel forward: orient should change.
+Turn only the right wheel forward: orient should change the other way.
+If pos stays at 0.000, the encoders aren't counting:
+check the A/B wires (left A → D2, B → D3; right A → D4, B → D8) and VCC → 3.3V, GND,
+if the wiring is right, the encoders probably need more than 3.3V. Power them from 5V and put a voltage divider on A and B (for example 10 kΩ + 20 kΩ). Never connect 5V signals directly to the Nano.
+Part E: Motor test (robot on a box, wheels in the air)
+
+Upload DeadZoneTest.ino and connect the motor battery.
+
+Both wheels should spin forward. If one spins backward, swap its two motor wires (or note which one is reversed).
+Watch the Serial Monitor and write down the % where each wheel starts turning. That's the dead zone. Left and right can be different.
+In the sketch, swap the IN1/IN2 HIGH/LOW lines and run it again for the other direction.
+Part F: Does it drive under the fall? (most important check)
+
+Upload SelfBalancingRobotSequence.ino again with holdEnabled = false and seqPaused = true. Robot still on the box, motor battery connected. Keep a hand on the battery plug, or type x in the Serial Monitor to stop.
+
+Tilt the robot forward (less than 40°): the wheels must spin forward, so the robot drives under itself.
+Tilt it back: the wheels must spin backward.
+Small tilt gives slow wheels, and more tilt gives faster wheels. Because Kp is high, they'll already be at full speed at a few degrees.
+What you see	What to change
+Both wheels spin the wrong way	Flip ACCEL_SIGN and GYRO_SIGN together (both, so they still agree)
+One wheel right, one wrong	Flip only that wheel's MOTOR_L_INVERT or MOTOR_R_INVERT
+Wheels stop above 40°	That's correct: it's the safety cut-off
+Part G: First balance and tuning (on the floor, hand close by)
+
+Same settings: holdEnabled = false, seqPaused = true.
+
+Hold the robot upright, then let go gently. Be ready to catch it.
+Tune in this order, changing one value at a time:
+What the robot does	What to change
+Falls slowly, motors too weak	Raise Kp
+Shakes fast and hard back and forth	Lower Kp (try 4, then 3)
+Balances but wobbles slowly back and forth	Add Kd: try 500, 1000, 2000…
+Always rolls the same way	Balance point offset, see below
+Balance point offset: add this line in imuRead(), right after the accelG = ... line:
+cpp
+accelG += TILT_OFFSET_DEG / 57.29578f;
+
+and this line at the top, with the other settings:
+
+cpp
+const float TILT_OFFSET_DEG = 0.7f;
+
+Then adjust it in small steps (0.3–0.5) until the robot stays in place instead of rolling away. If it gets worse, go the other way, for example −0.7.
+
+Write down each value and what the robot did. That's good material for the report.
+Part H: Turn the extras on, one by one
+Position hold: set holdEnabled = true, seqPaused = true and ORIENT_ENABLE_DEFAULT = false.
+Let it balance, then push it gently a few cm. It should roll back to its spot.
+If it runs away: flip both ENC_L_SIGN and ENC_R_SIGN.
+If it swings back and forth more and more: lower POS_KC (for example 0.3).
+Orientation hold: set ORIENT_ENABLE_DEFAULT = true.
+Turn the robot by hand a bit. It should turn back.
+If it turns further away, swap the signs in orientationAdjust(), or ask me.
+Sequence: press the button on D12, or set seqPaused = false.
+Expected: about 2.7 s forward, small turns, 6 s wait, then the same backwards.
+If it can't keep up and falls, make the steps smaller: POSITION_STEP 0.0035 → 0.001.
+
+Safety the whole time: keep a hand near the robot, type x to stop, and unplug the motor battery if anything goes wrong.
