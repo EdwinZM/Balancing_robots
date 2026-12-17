@@ -1,30 +1,31 @@
 
 /*
   Self-Balancing Robot - Arduino Nano ESP32
-  ------------------------------------------
-  LQR controller implementation.
+  =========================================
+  Standalone four-state LQR controller.
 
   Hardware:
     - Arduino Nano ESP32
-    - SparkFun 9DoF ICM-20948
-    - DC Motor Driver 2x7A
-    - 2x DFRobot 12V motors with encoders
-    - 2x DFRobot encoder adapters
+    - SparkFun ICM-20948 IMU (address 0x69)
+    - DFRobot DRI0041 dual motor driver
+    - 2x DFRobot FIT0277 encoder motors
 
-  Serial monitor (115200 baud):
-    x = stop motors
-    r = restart
+  LQR states:
+    x       = position (m)
+    x_dot   = velocity (m/s)
+    phi     = pitch angle (rad)
+    phi_dot = angular velocity (rad/s)
 
-  Button on D12: pause / resume sequence.
+
 */
 
 #include <Wire.h>
-#include <ctype.h>
+#include <math.h>
 #include "ICM_20948.h"
 
 
 // ============================================================================
-// PINS
+// 1. PINS
 // ============================================================================
 
 // Left motor
@@ -43,188 +44,81 @@ const int PIN_ENC_L_B = D3;
 const int PIN_ENC_R_A = D4;
 const int PIN_ENC_R_B = D8;
 
-// Push button
-const int PIN_BUTTON = D12;
-
 
 // ============================================================================
-// SETTINGS
+// 2. HARDWARE SETTINGS
 // ============================================================================
 
-const int ACCEL_AXIS = 2;
-const int GYRO_AXIS  = 0;
+const bool IMU_AD0 = true;
 
-const float ACCEL_SIGN = -1.0f;
-const float GYRO_SIGN = 1.0f;
+const float WHEEL_RADIUS_M = 0.045f;
 
-const int IMU_AD0 = 1;
+// Encoder: 663 PPR, counting both edges of channel A
+const float COUNTS_PER_WHEEL_REV = 1326.0f;
 
-// Motor / encoder direction
+// Encoder directions
 const float ENC_L_SIGN = 1.0f;
 const float ENC_R_SIGN = -1.0f;
 
-const bool MOTOR_L_INVERT = false;
-const bool MOTOR_R_INVERT = true;
+// Motor directions
+const bool MOTOR_L_INVERT = true;
+const bool MOTOR_R_INVERT = false;
 
-// Odometry constants
-const float COUNTS_PER_POSITION = 630.0f;
-const float COUNTS_PER_TURN = 3800.0f;
+// IMU mounting directions
+const float PITCH_ACCEL_SIGN = 1.0f;
+const float PITCH_GYRO_SIGN = 1.0f;
+
+
+// ============================================================================
+// 3. LQR GAINS
+// ============================================================================
+
+const float K1 = 1.4142f;
+const float K2 = 1.1618f;
+const float K3 = 10.6817f;
+const float K4 = 1.4732f;
+
+
+// ============================================================================
+// 4. MOTOR SETTINGS
+// ============================================================================
+
+// Torque-to-PWM conversion scale.
+// This must be calibrated for the actual motors and driver.
+const float MAX_TOTAL_WHEEL_TORQUE_NM = 1.08f;
+
+const float MAX_MOTOR_DUTY = 1.0f;
+
+// Leave zero until motor deadband has been measured.
+const float MOTOR_MIN_DUTY = 0.0f;
+
+
+// ============================================================================
+// 5. CONTROL SETTINGS
+// ============================================================================
+
+const uint32_t CONTROL_PERIOD_US = 10000UL; // 100 Hz
+
+const uint32_t VELOCITY_WINDOW_US = 50000UL;
+
+const float COMPLEMENTARY_ALPHA = 0.98f;
+
+const float DEG_TO_RAD_F = 0.017453292519943295f;
+const float RAD_TO_DEG_F = 57.29577951308232f;
+
 
 // Safety
 const bool USE_FALL_CUTOFF = true;
-const float FALL_ANGLE_DEG = 40.0f;
+const float FALL_ANGLE_DEG = 35.0f;
+
+const uint32_t IMU_TIMEOUT_US = 30000UL;
+
+// One control-loop interval before motor reversal
+const uint32_t REVERSAL_DEADTIME_US = CONTROL_PERIOD_US;
 
 
 // ============================================================================
-// CONSTANTS
-// ============================================================================
-
-const float LOOP_DT_S = 0.010f;
-
-// Gyroscope scale
-const float GYRO_DIVIDER = 13410000.0f;
-const float DT_MIN = 0.005f;
-const float DT_MAX = 0.020f;
-
-// Complementary filter
-const float COMBINE_ALPHA = 0.995f;
-const float COMBINE_SCALE = 12000.0f;
-
-// Accelerometer
-const float ACCEL_DIVIDER = 2048.0f;
-
-// Filter ratio
-const float MIX_ALPHA = 0.45f;
-
-
-// ============================================================================
-// LQR CONTROLLER
-// ============================================================================
-
-// State vector:
-// [x, x_dot, phi, phi_dot]
-//
-// Control law:
-// T = -(K1*x + K2*x_dot + K3*phi + K4*phi_dot)
-
-const float K1 = 0.5774f;
-const float K2 = 0.8770f;
-const float K3 = 10.2926f;
-const float K4 = 1.1052f;
-
-// Maximum combined torque of both wheels at full PWM
-const float MAX_TOTAL_WHEEL_TORQUE_NM = 4.94f;
-
-// Maximum motor duty cycle
-const float MAX_MOTOR_DUTY = 1.0f;
-
-// Sensor direction corrections
-const bool LQR_PHI_INVERT = false;
-const bool LQR_PHI_RATE_INVERT = false;
-
-
-// ============================================================================
-// POSITION CONTROLLER
-// ============================================================================
-
-const float POS_KC = 0.7f;
-const float POS_TD_S = 0.002f * 60.0f;
-
-const bool POS_ENABLE_DEFAULT = true;
-
-
-// ============================================================================
-// ORIENTATION CONTROLLER
-// ============================================================================
-
-const float ORIENT_KC = 0.2f;
-const bool ORIENT_ENABLE_DEFAULT = true;
-
-
-// ============================================================================
-// LAG FILTERS
-// ============================================================================
-
-const float LAG_TAU_S = 0.0001f * 60.0f;
-
-
-// ============================================================================
-// DRIVE STEPS
-// ============================================================================
-
-const float ORIENT_STEP = 0.2f;
-const float POSITION_STEP = 0.0035f;
-
-
-// ============================================================================
-// TIMED DRIVE SEQUENCE
-// ============================================================================
-
-const uint32_t SEQ_TIME_MS[10] =
-{
-  2700, 2800, 2800, 2700, 6000,
-  2700, 2800, 2800, 2700, 6000
-};
-
-const bool SEQ_W[10] =
-{
-  1, 1, 1, 1, 0,
-  0, 0, 0, 0, 0
-};
-
-const bool SEQ_S[10] =
-{
-  0, 0, 0, 0, 0,
-  1, 1, 1, 1, 0
-};
-
-const bool SEQ_A[10] =
-{
-  0, 1, 0, 0, 0,
-  0, 1, 0, 0, 0
-};
-
-const bool SEQ_D[10] =
-{
-  0, 0, 1, 0, 0,
-  0, 0, 1, 0, 0
-};
-
-
-// ============================================================================
-// HELPERS
-// ============================================================================
-
-static float clampf(float x, float lo, float hi)
-{
-  return x < lo ? lo : (x > hi ? hi : x);
-}
-
-
-// ============================================================================
-// LAG FILTER
-// ============================================================================
-
-struct LagFilter
-{
-  float y = 0.0f;
-
-  float update(float x, float dt, float lo, float hi, bool reinit)
-  {
-    if (reinit)
-      y = x;
-    else
-      y += (dt / (LAG_TAU_S + dt)) * (x - y);
-
-    y = clampf(y, lo, hi);
-
-    return y;
-  }
-};
-
-
-// ============================================================================
-// GLOBAL STATE
+// 6. GLOBAL VARIABLES
 // ============================================================================
 
 ICM_20948_I2C imu;
@@ -232,41 +126,94 @@ ICM_20948_I2C imu;
 volatile long encCountL = 0;
 volatile long encCountR = 0;
 
-LagFilter gyroLag;
-LagFilter accelLag;
-LagFilter posLag;
-LagFilter orientLag;
-LagFilter motorLag;
+float gyroBiasDps = 0.0f;
+float accelPitchOffsetRad = 0.0f;
 
-float combineFeedback = 0.0f;
+float pitchRad = 0.0f;
+float pitchRateRadS = 0.0f;
 
-float posPrevError = 0.0f;
+long encoderZeroL = 0;
+long encoderZeroR = 0;
 
-float requestedOrientation = 0.0f;
-float requestedPosition = 0.0f;
+long velocityLastL = 0;
+long velocityLastR = 0;
 
-uint32_t seqStartMs = 0;
+uint32_t velocityWindowStartUs = 0;
 
-int seqStep = 9;
+float linearVelocityMS = 0.0f;
+float positionM = 0.0f;
 
-bool holdEnabled = false;
-bool seqPaused = true;
-bool lastButton = false;
-bool running = true;
-bool firstLoop = true;
+// Safety fault latch
+bool safetyFault = false;
 
-float gyroOffsetRaw = 0.0f;
-
-// Independent direction tracking
-bool lastDirectionL = false;
-bool lastDirectionR = false;
+// Timing
+uint32_t nextControlUs = 0;
+uint32_t lastControlUs = 0;
+uint32_t lastImuUs = 0;
+uint32_t lastPrintMs = 0;
 
 
 // ============================================================================
-// ENCODER INTERRUPTS
+// 7. MOTOR DIRECTION STATE
 // ============================================================================
 
-void IRAM_ATTR isrEncL()
+struct MotorState
+{
+  bool directionKnown;
+  bool forward;
+  bool waitingForDirection;
+  bool pendingForward;
+  uint32_t directionChangeUs;
+};
+
+MotorState leftMotorState = {false, true, false, true, 0};
+MotorState rightMotorState = {false, true, false, true, 0};
+
+
+// ============================================================================
+// 8. HELPER FUNCTIONS
+// ============================================================================
+
+float clampFloat(float value, float minimum, float maximum)
+{
+  if (value < minimum)
+    return minimum;
+
+  if (value > maximum)
+    return maximum;
+
+  return value;
+}
+
+
+float wrapAngleRad(float angle)
+{
+  while (angle > PI)
+    angle -= 2.0f * PI;
+
+  while (angle < -PI)
+    angle += 2.0f * PI;
+
+  return angle;
+}
+
+
+void readEncoderCounts(long &left, long &right)
+{
+  noInterrupts();
+
+  left = encCountL;
+  right = encCountR;
+
+  interrupts();
+}
+
+
+// ============================================================================
+// 9. ENCODER INTERRUPTS
+// ============================================================================
+
+void IRAM_ATTR encoderLeftISR()
 {
   bool a = digitalRead(PIN_ENC_L_A);
   bool b = digitalRead(PIN_ENC_L_B);
@@ -274,7 +221,8 @@ void IRAM_ATTR isrEncL()
   encCountL += (a == b) ? 1 : -1;
 }
 
-void IRAM_ATTR isrEncR()
+
+void IRAM_ATTR encoderRightISR()
 {
   bool a = digitalRead(PIN_ENC_R_A);
   bool b = digitalRead(PIN_ENC_R_B);
@@ -284,10 +232,10 @@ void IRAM_ATTR isrEncR()
 
 
 // ============================================================================
-// 1. ACCELEROMETER AND GYROSCOPE OPEN
+// 10. IMU INITIALIZATION
 // ============================================================================
 
-bool imuOpen()
+bool imuBegin()
 {
   Wire.begin();
   Wire.setClock(400000);
@@ -298,7 +246,8 @@ bool imuOpen()
     return false;
 
   const uint8_t both =
-    ICM_20948_Internal_Acc | ICM_20948_Internal_Gyr;
+    ICM_20948_Internal_Acc |
+    ICM_20948_Internal_Gyr;
 
   bool ok = true;
 
@@ -361,10 +310,14 @@ bool imuOpen()
 
 
 // ============================================================================
-// 2. GYROSCOPE AND ACCELEROMETER READ
+// 11. IMU READING
 // ============================================================================
 
-bool imuRead(float &gyroRaw, float &accelG)
+bool readImu(
+  float &accelYmg,
+  float &accelZmg,
+  float &gyroXdps
+)
 {
   if (!imu.dataReady())
     return false;
@@ -374,566 +327,431 @@ bool imuRead(float &gyroRaw, float &accelG)
   if (imu.status != ICM_20948_Stat_Ok)
     return false;
 
-  float acc[3] =
-  {
-    imu.accX(),
-    imu.accY(),
-    imu.accZ()
-  };
-
-  float gyr[3] =
-  {
-    imu.gyrX(),
-    imu.gyrY(),
-    imu.gyrZ()
-  };
-
-  accelG =
-    ACCEL_SIGN * acc[ACCEL_AXIS] / 1000.0f;
-
-  gyroRaw =
-    GYRO_SIGN * gyr[GYRO_AXIS] / 0.00875f;
+  accelYmg = imu.accY();
+  accelZmg = imu.accZ();
+  gyroXdps = imu.gyrX();
 
   return true;
 }
 
 
 // ============================================================================
-// 3. GYROSCOPE CALIBRATION
+// 12. IMU CALIBRATION
 // ============================================================================
 
-void calibrateGyro()
+bool calibrateImu()
 {
-  const int N = 300;
+  const int samplesRequired = 400;
 
-  float sum = 0;
-  float g, a;
+  int samples = 0;
 
-  int n = 0;
+  float gyroSum = 0.0f;
+  float pitchSum = 0.0f;
 
-  while (n < N)
+  Serial.println(
+    "Hold robot upright and still: calibrating IMU..."
+  );
+
+  while (samples < samplesRequired)
   {
-    if (imuRead(g, a))
+    float ay, az, gx;
+
+    if (readImu(ay, az, gx))
     {
-      sum += -g;
-      n++;
+      float accelPitch = atan2f(ay, az);
+
+      gyroSum += gx;
+      pitchSum += accelPitch;
+
+      samples++;
     }
 
     delay(2);
   }
 
-  gyroOffsetRaw = sum / N;
+  gyroBiasDps = gyroSum / samplesRequired;
+
+  accelPitchOffsetRad = pitchSum / samplesRequired;
+
+  pitchRad = 0.0f;
+
+  Serial.print("Gyro bias: ");
+  Serial.println(gyroBiasDps, 4);
+
+  Serial.println("IMU calibration complete.");
+
+  return true;
 }
 
 
 // ============================================================================
-// 4. GYROSCOPE CONDITION
+// 13. PITCH ESTIMATION
 // ============================================================================
 
-float gyroCondition(float rawGyro, bool reinit)
-{
-  float zeroed = -rawGyro - gyroOffsetRaw;
-
-  return gyroLag.update(
-    zeroed,
-    0.008f,
-    -5000.0f,
-    5000.0f,
-    reinit
-  );
-}
-
-
-// ============================================================================
-// 5. ACCELEROMETER CONDITION
-// ============================================================================
-
-float accelCondition(float zValue, bool reinit)
-{
-  float limited = -clampf(zValue, -1.0f, 1.0f);
-
-  float lagged = accelLag.update(
-    limited,
-    0.005f,
-    -100.0f,
-    100.0f,
-    reinit
-  );
-
-  return lagged / ACCEL_DIVIDER;
-}
-
-
-// ============================================================================
-// 6. GYROSCOPE SCALE
-// ============================================================================
-
-void gyroScale(
-  float condGyro,
-  float dt,
-  float &angularVelocity,
-  float &scaledGyro
-)
-{
-  angularVelocity = condGyro / GYRO_DIVIDER;
-
-  scaledGyro = angularVelocity * dt;
-}
-
-
-// ============================================================================
-// 7. FILTER RATIO ADD
-// ============================================================================
-
-float ratioAdd(float hpf, float lpf, float alpha)
-{
-  return alpha * hpf + (1.0f - alpha) * lpf;
-}
-
-
-// ============================================================================
-// 8. COMPLEMENTARY FILTER
-// ============================================================================
-
-float combineAccelGyro(
-  float scaledGyro,
-  float condAccel,
-  bool reinit
-)
-{
-  if (reinit)
-    combineFeedback = 0.0f;
-
-  float hpf = combineFeedback + scaledGyro;
-
-  combineFeedback = ratioAdd(
-    hpf,
-    condAccel,
-    COMBINE_ALPHA
-  );
-
-  return -(combineFeedback * COMBINE_SCALE);
-}
-
-
-// ============================================================================
-// 9. MOTORS ODOMETRY
-// ============================================================================
-
-void odometry(
-  bool resetEncoders,
-  float &orientationDeg,
-  float &position
-)
-{
-  if (resetEncoders)
-  {
-    noInterrupts();
-
-    encCountL = 0;
-    encCountR = 0;
-
-    interrupts();
-  }
-
-  noInterrupts();
-
-  long l = encCountL;
-  long r = encCountR;
-
-  interrupts();
-
-  float L = ENC_L_SIGN * (float)l;
-  float R = ENC_R_SIGN * (float)r;
-
-  orientationDeg =
-    (L - R) / COUNTS_PER_TURN * 360.0f;
-
-  position =
-    (L / COUNTS_PER_POSITION +
-     R / COUNTS_PER_POSITION) / 2.0f;
-}
-
-
-// ============================================================================
-// 10. ORIENTATION COMPONENT
-// ============================================================================
-
-float orientationComponent(
-  float measured,
-  float requested,
-  bool enable,
-  bool reinit
-)
-{
-  float lagged = orientLag.update(
-    requested - measured,
-    0.008f,
-    -1e6f,
-    1e6f,
-    reinit
-  );
-
-  float out = clampf(
-    ORIENT_KC * lagged,
-    -10.0f,
-    10.0f
-  );
-
-  return enable ? out : 0.0f;
-}
-
-
-// ============================================================================
-// 11. POSITION COMPONENT
-// ============================================================================
-
-float positionComponent(
-  float measured,
-  float requested,
-  bool enable,
-  bool reinit,
+void updatePitch(
+  float accelYmg,
+  float accelZmg,
+  float gyroXdps,
   float dt
 )
 {
-  float err = 2.0f * (requested - measured);
-
-  float lagged = posLag.update(
-    err,
-    0.01f,
-    -100.0f,
-    100.0f,
-    reinit
+  float accelPitchRaw = atan2f(
+    accelYmg,
+    accelZmg
   );
 
-  if (reinit)
-    posPrevError = lagged;
+  float accelPitch =
+    PITCH_ACCEL_SIGN *
+    wrapAngleRad(accelPitchRaw - accelPitchOffsetRad);
 
-  float deriv = (lagged - posPrevError) / dt;
+  pitchRateRadS =
+    PITCH_GYRO_SIGN *
+    (gyroXdps - gyroBiasDps) *
+    DEG_TO_RAD_F;
 
-  posPrevError = lagged;
+  // Gyroscope integration
+  pitchRad += pitchRateRadS * dt;
 
-  float pd = clampf(
-    POS_KC * (lagged + POS_TD_S * deriv),
-    -1.0f,
-    1.0f
-  );
+  // Complementary filter
+  pitchRad =
+    COMPLEMENTARY_ALPHA * pitchRad +
+    (1.0f - COMPLEMENTARY_ALPHA) * accelPitch;
 
-  return enable ? -pd : 0.0f;
+  pitchRad = wrapAngleRad(pitchRad);
 }
 
 
 // ============================================================================
-// 12. LQR CONTROLLER
+// 14. POSITION INITIALIZATION
 // ============================================================================
 
-float lqrController(
-  float position,
-  float velocity,
-  float phi,
-  float phiDot,
-  float positionReference
-)
+void zeroPositionAtCurrentLocation()
 {
-  float positionError = position - positionReference;
+  readEncoderCounts(
+    encoderZeroL,
+    encoderZeroR
+  );
 
-  float torque =
-    -(K1 * positionError
-    + K2 * velocity
-    + K3 * phi
-    + K4 * phiDot);
+  velocityLastL = encoderZeroL;
+  velocityLastR = encoderZeroR;
 
-  return torque;
+  velocityWindowStartUs = micros();
+
+  positionM = 0.0f;
+  linearVelocityMS = 0.0f;
 }
 
 
 // ============================================================================
-// 13. MOTOR CONDITION
+// 15. POSITION AND VELOCITY
 // ============================================================================
 
-float motorCondition(float unconditioned, bool reinit)
+void updateOdometry(uint32_t nowUs)
 {
-  // Preserve the sign of the LQR output.
+  long countL, countR;
 
-  float limited = clampf(
-    unconditioned,
-    -MAX_MOTOR_DUTY,
-    MAX_MOTOR_DUTY
-  );
+  readEncoderCounts(countL, countR);
 
-  return motorLag.update(
-    limited,
-    0.008f,
-    -MAX_MOTOR_DUTY,
-    MAX_MOTOR_DUTY,
-    reinit
-  );
-}
+  float correctedL =
+    ENC_L_SIGN * (float)(countL - encoderZeroL);
 
+  float correctedR =
+    ENC_R_SIGN * (float)(countR - encoderZeroR);
 
-// ============================================================================
-// 14. TORQUE TO MOTOR DUTY CONVERSION
-// ============================================================================
+  float averageCounts =
+    0.5f * (correctedL + correctedR);
 
-float torqueToDuty(float torque)
-{
-  if (MAX_TOTAL_WHEEL_TORQUE_NM <= 0.0001f)
-    return 0.0f;
+  const float metresPerCount =
+    (2.0f * PI * WHEEL_RADIUS_M) /
+    COUNTS_PER_WHEEL_REV;
 
-  // Preserve positive and negative torque.
-  float duty =
-    torque / MAX_TOTAL_WHEEL_TORQUE_NM;
+  // Position in metres
+  positionM = averageCounts * metresPerCount;
 
-  return clampf(
-    duty,
-    -MAX_MOTOR_DUTY,
-    MAX_MOTOR_DUTY
-  );
-}
+  // Calculate velocity every 50 ms
+  uint32_t windowElapsed =
+    nowUs - velocityWindowStartUs;
 
-
-// ============================================================================
-// 15. MOTOR ORIENTATION ADJUSTMENT
-// ============================================================================
-
-void orientationAdjust(
-  float motorValue,
-  float orientAdj,
-  float &left,
-  float &right
-)
-{
-  // Each motor receives an independent signed command.
-  // This preserves the direction of each wheel.
-
-  left = clampf(
-    motorValue - orientAdj,
-    -1.0f,
-    1.0f
-  );
-
-  right = clampf(
-    motorValue + orientAdj,
-    -1.0f,
-    1.0f
-  );
-}
-
-
-// ============================================================================
-// 16. MOTOR WRITE
-// ============================================================================
-
-static void driveOne(
-  int pinPwm,
-  int pinIn1,
-  int pinIn2,
-  bool forward,
-  float duty,
-  bool brake
-)
-{
-  if (brake)
+  if (windowElapsed >= VELOCITY_WINDOW_US)
   {
-    digitalWrite(pinIn1, LOW);
-    digitalWrite(pinIn2, LOW);
+    float leftDelta =
+      ENC_L_SIGN * (float)(countL - velocityLastL);
 
-    analogWrite(pinPwm, 0);
+    float rightDelta =
+      ENC_R_SIGN * (float)(countR - velocityLastR);
+
+    float averageDeltaCounts =
+      0.5f * (leftDelta + rightDelta);
+
+    float displacement =
+      averageDeltaCounts * metresPerCount;
+
+    float windowSeconds =
+      windowElapsed * 1.0e-6f;
+
+    float rawVelocity =
+      displacement / windowSeconds;
+
+    linearVelocityMS =
+      0.5f * linearVelocityMS +
+      0.5f * rawVelocity;
+
+    velocityLastL = countL;
+    velocityLastR = countR;
+
+    velocityWindowStartUs = nowUs;
+  }
+}
+
+
+// ============================================================================
+// 16. MOTOR STOP
+// ============================================================================
+
+void stopOneMotor(
+  int pwmPin,
+  int in1Pin,
+  int in2Pin
+)
+{
+  analogWrite(pwmPin, 0);
+
+  digitalWrite(in1Pin, LOW);
+  digitalWrite(in2Pin, LOW);
+}
+
+
+void stopMotors()
+{
+  stopOneMotor(
+    PIN_L_PWM,
+    PIN_L_IN1,
+    PIN_L_IN2
+  );
+
+  stopOneMotor(
+    PIN_R_PWM,
+    PIN_R_IN1,
+    PIN_R_IN2
+  );
+}
+
+
+void resetMotorDirectionStates()
+{
+  leftMotorState.directionKnown = false;
+  leftMotorState.waitingForDirection = false;
+
+  rightMotorState.directionKnown = false;
+  rightMotorState.waitingForDirection = false;
+}
+
+
+// ============================================================================
+// 17. INDIVIDUAL MOTOR CONTROL
+// ============================================================================
+
+void writeOneMotor(
+  int pwmPin,
+  int in1Pin,
+  int in2Pin,
+  bool invert,
+  float signedCommand,
+  MotorState &state,
+  uint32_t nowUs
+)
+{
+  signedCommand = clampFloat(
+    signedCommand,
+    -1.0f,
+    1.0f
+  );
+
+  if (fabsf(signedCommand) < 0.001f)
+  {
+    stopOneMotor(pwmPin, in1Pin, in2Pin);
+
+    state.waitingForDirection = false;
+
+    return;
+  }
+
+  bool forward = signedCommand > 0.0f;
+
+  if (invert)
+    forward = !forward;
+
+  int pwmValue =
+    (int)(fabsf(signedCommand) * 255.0f);
+
+  if (!state.directionKnown)
+  {
+    state.forward = forward;
+    state.directionKnown = true;
+  }
+
+  if (state.waitingForDirection)
+  {
+    if (forward != state.pendingForward)
+    {
+      state.pendingForward = forward;
+      state.directionChangeUs = nowUs;
+
+      stopOneMotor(pwmPin, in1Pin, in2Pin);
+
+      return;
+    }
+
+    if (
+      (uint32_t)(nowUs - state.directionChangeUs)
+      < REVERSAL_DEADTIME_US
+    )
+    {
+      stopOneMotor(pwmPin, in1Pin, in2Pin);
+
+      return;
+    }
+
+    state.forward = state.pendingForward;
+
+    state.waitingForDirection = false;
+  }
+  else if (forward != state.forward)
+  {
+    state.pendingForward = forward;
+    state.waitingForDirection = true;
+    state.directionChangeUs = nowUs;
+
+    stopOneMotor(pwmPin, in1Pin, in2Pin);
 
     return;
   }
 
   digitalWrite(
-    pinIn1,
-    forward ? HIGH : LOW
+    in1Pin,
+    state.forward ? HIGH : LOW
   );
 
   digitalWrite(
-    pinIn2,
-    forward ? LOW : HIGH
+    in2Pin,
+    state.forward ? LOW : HIGH
   );
 
   analogWrite(
-    pinPwm,
-    (int)(clampf(duty, 0.0f, 1.0f) * 255.0f)
+    pwmPin,
+    pwmValue
   );
 }
 
 
 // ============================================================================
-// 17. INDEPENDENT LEFT / RIGHT MOTOR DIRECTIONS
+// 18. WRITE BOTH MOTORS
 // ============================================================================
 
-void motorsWrite(
-  float left,
-  float right,
-  bool reinit
+void writeMotors(
+  float leftCommand,
+  float rightCommand,
+  uint32_t nowUs
 )
 {
-  // Determine direction independently.
-  bool forwardL = left >= 0.0f;
-  bool forwardR = right >= 0.0f;
-
-  // Detect direction changes independently.
-  bool changedL =
-    (forwardL != lastDirectionL) || reinit;
-
-  bool changedR =
-    (forwardR != lastDirectionR) || reinit;
-
-  lastDirectionL = forwardL;
-  lastDirectionR = forwardR;
-
-  // Account for mirrored motor mounting.
-  bool dirL =
-    MOTOR_L_INVERT ? !forwardL : forwardL;
-
-  bool dirR =
-    MOTOR_R_INVERT ? !forwardR : forwardR;
-
-  // LEFT MOTOR
-  driveOne(
+  writeOneMotor(
     PIN_L_PWM,
     PIN_L_IN1,
     PIN_L_IN2,
-    dirL,
-    fabsf(left),
-    changedL
+    MOTOR_L_INVERT,
+    leftCommand,
+    leftMotorState,
+    nowUs
   );
 
-  // RIGHT MOTOR
-  driveOne(
+  writeOneMotor(
     PIN_R_PWM,
     PIN_R_IN1,
     PIN_R_IN2,
-    dirR,
-    fabsf(right),
-    changedR
+    MOTOR_R_INVERT,
+    rightCommand,
+    rightMotorState,
+    nowUs
   );
 }
 
 
 // ============================================================================
-// 18. STOP MOTORS
+// 19. LQR CONTROLLER
 // ============================================================================
 
-void motorsStop()
+float calculateLqrTorque()
 {
-  driveOne(
-    PIN_L_PWM,
-    PIN_L_IN1,
-    PIN_L_IN2,
-    true,
-    0,
-    true
-  );
-
-  driveOne(
-    PIN_R_PWM,
-    PIN_R_IN1,
-    PIN_R_IN2,
-    true,
-    0,
-    true
+  return -(
+    K1 * positionM +
+    K2 * linearVelocityMS +
+    K3 * pitchRad +
+    K4 * pitchRateRadS
   );
 }
 
 
 // ============================================================================
-// 19. SERIAL COMMANDS
+// 20. TORQUE TO MOTOR DUTY
 // ============================================================================
 
-void readSerialKeys()
+float torqueToSignedDuty(float totalTorqueNm)
 {
-  while (Serial.available())
+  if (MAX_TOTAL_WHEEL_TORQUE_NM <= 0.0f)
+    return 0.0f;
+
+  float command =
+    totalTorqueNm / MAX_TOTAL_WHEEL_TORQUE_NM;
+
+  command = clampFloat(
+    command,
+    -MAX_MOTOR_DUTY,
+    MAX_MOTOR_DUTY
+  );
+
+  // Optional deadband compensation
+  if (
+    MOTOR_MIN_DUTY > 0.0f &&
+    fabsf(command) > 0.0f
+  )
   {
-    char c = tolower(Serial.read());
+    float magnitude = fabsf(command);
 
-    if (c == 'x')
-    {
-      running = false;
+    float corrected =
+      MOTOR_MIN_DUTY +
+      magnitude * (1.0f - MOTOR_MIN_DUTY);
 
-      motorsStop();
+    command = (command > 0.0f)
+      ? corrected
+      : -corrected;
+  }
 
-      Serial.println("STOPPED (r = restart)");
-    }
+  return command;
+}
 
-    if (c == 'r')
-    {
-      running = true;
-      firstLoop = true;
 
-      seqStartMs = millis();
-      seqStep = 9;
+// ============================================================================
+// 21. SAFETY SHUTDOWN
+// ============================================================================
 
-      requestedOrientation = 0;
-      requestedPosition = 0;
+void stopForSafetyFault(const char *reason)
+{
+  if (!safetyFault)
+  {
+    safetyFault = true;
 
-      Serial.println("restart");
-    }
+    stopMotors();
+
+    resetMotorDirectionStates();
+
+    Serial.print("SAFETY STOP: ");
+    Serial.println(reason);
   }
 }
 
 
 // ============================================================================
-// 20. UPDATE SEQUENCE AND SETPOINTS
-// ============================================================================
-
-void updateSequenceAndSetpoints()
-{
-  if (seqPaused)
-  {
-    seqStartMs = millis();
-
-    return;
-  }
-
-  uint32_t now = millis();
-
-  if (now - seqStartMs > SEQ_TIME_MS[seqStep])
-  {
-    seqStartMs = now;
-
-    seqStep = (seqStep + 1) % 10;
-  }
-
-  bool w = SEQ_W[seqStep];
-  bool s = SEQ_S[seqStep];
-  bool a = SEQ_A[seqStep];
-  bool d = SEQ_D[seqStep];
-
-  requestedOrientation +=
-    ORIENT_STEP * ((a ? 1 : 0) - (d ? 1 : 0));
-
-  requestedPosition +=
-    POSITION_STEP * ((w ? 1 : 0) - (s ? 1 : 0));
-}
-
-
-// ============================================================================
-// 21. BUTTON TOGGLE
-// ============================================================================
-
-void readButtonToggle()
-{
-  bool pressed =
-    (digitalRead(PIN_BUTTON) == LOW);
-
-  if (pressed && !lastButton)
-  {
-    seqPaused = !seqPaused;
-
-    Serial.println(
-      seqPaused ? "sequence paused" : "sequence running"
-    );
-  }
-
-  lastButton = pressed;
-}
-
-
-// ============================================================================
-// SETUP
+// 22. SETUP
 // ============================================================================
 
 void setup()
@@ -943,15 +761,15 @@ void setup()
   delay(500);
 
   // Motor pins
+  pinMode(PIN_L_PWM, OUTPUT);
   pinMode(PIN_L_IN1, OUTPUT);
   pinMode(PIN_L_IN2, OUTPUT);
-  pinMode(PIN_L_PWM, OUTPUT);
 
+  pinMode(PIN_R_PWM, OUTPUT);
   pinMode(PIN_R_IN1, OUTPUT);
   pinMode(PIN_R_IN2, OUTPUT);
-  pinMode(PIN_R_PWM, OUTPUT);
 
-  motorsStop();
+  stopMotors();
 
   // Encoder pins
   pinMode(PIN_ENC_L_A, INPUT_PULLUP);
@@ -962,302 +780,197 @@ void setup()
 
   attachInterrupt(
     digitalPinToInterrupt(PIN_ENC_L_A),
-    isrEncL,
+    encoderLeftISR,
     CHANGE
   );
 
   attachInterrupt(
     digitalPinToInterrupt(PIN_ENC_R_A),
-    isrEncR,
+    encoderRightISR,
     CHANGE
   );
 
-  // Button
-  pinMode(PIN_BUTTON, INPUT_PULLUP);
-
-  // IMU
-  if (!imuOpen())
+  // Initialize IMU
+  if (!imuBegin())
   {
     Serial.println(
-      "IMU not found - check Qwiic cable (SDA A4, SCL A5, 3V3, GND)"
+      "ERROR: ICM-20948 not detected."
     );
 
     while (true)
-      delay(1000);
+    {
+      stopMotors();
+      delay(100);
+    }
   }
 
-  // Gyroscope calibration
-  Serial.println(
-    "Keep the robot still: measuring gyro offset..."
-  );
+  // Calibrate IMU
+  calibrateImu();
 
-  calibrateGyro();
+  // Initialize encoder measurements
+  zeroPositionAtCurrentLocation();
 
-  Serial.printf(
-    "Gyro offset = %.1f (LabVIEW used 91)\n",
-    gyroOffsetRaw
-  );
+  lastControlUs = micros();
 
-  seqStartMs = millis();
+  nextControlUs =
+    lastControlUs + CONTROL_PERIOD_US;
+
+  lastImuUs = lastControlUs;
+
+  Serial.println();
+  Serial.println("LQR robot ready.");
+  Serial.println("Balancing starts automatically.");
 }
 
 
 // ============================================================================
-// LOOP
+// 23. MAIN CONTROL LOOP
 // ============================================================================
 
 void loop()
 {
-  static uint32_t nextUs = micros();
-  static uint32_t lastPrint = 0;
+  const uint32_t nowUs = micros();
 
-  // Serial commands and button
-  readSerialKeys();
-  readButtonToggle();
+  // Fixed 100 Hz control loop
+  if ((int32_t)(nowUs - nextControlUs) < 0)
+    return;
 
-  if (!running)
+  nextControlUs += CONTROL_PERIOD_US;
+
+  if ((int32_t)(nowUs - nextControlUs) >= 0)
+    nextControlUs = nowUs + CONTROL_PERIOD_US;
+
+  // Calculate actual loop time
+  float dt =
+    (nowUs - lastControlUs) * 1.0e-6f;
+
+  lastControlUs = nowUs;
+
+  if (dt <= 0.0f || dt > 0.03f)
   {
-    delay(10);
+    stopForSafetyFault(
+      "control loop timing fault"
+    );
+
     return;
   }
 
-  // Fixed 100 Hz loop
-  if ((int32_t)(micros() - nextUs) < 0)
+  // ------------------------------------------------------------------------
+  // READ IMU
+  // ------------------------------------------------------------------------
+
+  float accelYmg;
+  float accelZmg;
+  float gyroXdps;
+
+  if (readImu(accelYmg, accelZmg, gyroXdps))
+  {
+    lastImuUs = nowUs;
+
+    updatePitch(
+      accelYmg,
+      accelZmg,
+      gyroXdps,
+      dt
+    );
+  }
+  else if (
+    (uint32_t)(nowUs - lastImuUs) > IMU_TIMEOUT_US
+  )
+  {
+    stopForSafetyFault(
+      "IMU data timeout"
+    );
+
     return;
-
-  nextUs += (uint32_t)(LOOP_DT_S * 1e6f);
-
-  // Read IMU
-  float gyroRaw;
-  float accelG;
-
-  if (!imuRead(gyroRaw, accelG))
-    return;
-
-  // Measure loop time
-  static uint32_t lastUs = 0;
-
-  uint32_t nowUs = micros();
-
-  float dt = (nowUs - lastUs) / 1e6f;
-
-  lastUs = nowUs;
-
-  bool reinit = firstLoop;
-
-  if (reinit)
-    dt = LOOP_DT_S;
-
-  dt = clampf(dt, DT_MIN, DT_MAX);
-
-  firstLoop = false;
-
-  // Update driving sequence
-  updateSequenceAndSetpoints();
-
-
-  // ========================================================================
-  // SENSOR CONDITIONING
-  // ========================================================================
-
-  float condGyro = gyroCondition(
-    gyroRaw,
-    reinit
-  );
-
-  float condAccel = accelCondition(
-    accelG,
-    reinit
-  );
-
-
-  // ========================================================================
-  // GYROSCOPE SCALE
-  // ========================================================================
-
-  float angVel;
-  float scaledGyro;
-
-  gyroScale(
-    condGyro,
-    dt,
-    angVel,
-    scaledGyro
-  );
-
-
-  // ========================================================================
-  // COMPLEMENTARY FILTER
-  // ========================================================================
-
-  float combined = combineAccelGyro(
-    scaledGyro,
-    condAccel,
-    reinit
-  );
-
-
-  // ========================================================================
-  // CONVERT SENSOR VALUES TO LQR STATES
-  // ========================================================================
-
-  // Pitch angle in radians
-  float phi =
-    combined * (ACCEL_DIVIDER / COMBINE_SCALE);
-
-  // Pitch angular velocity
-  float phiDot =
-    -angVel * ACCEL_DIVIDER;
-
-  if (LQR_PHI_INVERT)
-    phi = -phi;
-
-  if (LQR_PHI_RATE_INVERT)
-    phiDot = -phiDot;
-
-
-  // ========================================================================
-  // ODOMETRY
-  // ========================================================================
-
-  float orientation;
-  float position;
-
-  odometry(
-    reinit,
-    orientation,
-    position
-  );
-
-
-  // ========================================================================
-  // POSITION VELOCITY
-  // ========================================================================
-
-  static float previousPosition = 0.0f;
-
-  float xDot = 0.0f;
-
-  if (reinit)
-  {
-    previousPosition = position;
-  }
-  else
-  {
-    xDot = (position - previousPosition) / dt;
-    previousPosition = position;
   }
 
+  // ------------------------------------------------------------------------
+  // UPDATE POSITION AND VELOCITY
+  // ------------------------------------------------------------------------
 
-  // ========================================================================
-  // ORIENTATION COMPONENT
-  // ========================================================================
+  updateOdometry(nowUs);
 
-  float orientAdj = orientationComponent(
-    orientation,
-    requestedOrientation,
-    ORIENT_ENABLE_DEFAULT && holdEnabled,
-    reinit
-  );
+  // ------------------------------------------------------------------------
+  // FALL DETECTION
+  // ------------------------------------------------------------------------
 
-
-  // ========================================================================
-  // LQR CONTROLLER
-  // ========================================================================
-
-  float torqueCommand = lqrController(
-    position,
-    xDot,
-    phi,
-    phiDot,
-    requestedPosition
-  );
-
-
-  // ========================================================================
-  // TORQUE TO MOTOR DUTY
-  // ========================================================================
-
-  float dutyRaw = torqueToDuty(
-    torqueCommand
-  );
-
-
-  // ========================================================================
-  // MOTOR CONDITIONING
-  // ========================================================================
-
-  float motorDuty = motorCondition(
-    dutyRaw,
-    reinit
-  );
-
-
-  // ========================================================================
-  // LEFT / RIGHT MOTOR SPLIT
-  // ========================================================================
-
-  float left;
-  float right;
-
-  orientationAdjust(
-    motorDuty,
-    orientAdj,
-    left,
-    right
-  );
-
-
-  // ========================================================================
-  // FALL CUTOFF
-  // ========================================================================
-
-  float tiltDeg =
-    phi * 57.29578f;
-
-  if (USE_FALL_CUTOFF &&
-      fabsf(tiltDeg) > FALL_ANGLE_DEG)
+  if (
+    !safetyFault &&
+    USE_FALL_CUTOFF &&
+    fabsf(pitchRad) > FALL_ANGLE_DEG * DEG_TO_RAD_F
+  )
   {
-    motorsStop();
-  }
-  else
-  {
-    motorsWrite(
-      left,
-      right,
-      reinit
+    stopForSafetyFault(
+      "fall angle exceeded"
     );
   }
 
+  // ------------------------------------------------------------------------
+  // LQR CONTROL
+  // ------------------------------------------------------------------------
 
-  // ========================================================================
-  // DEBUG PRINT (10 Hz)
-  // ========================================================================
-
-  if (millis() - lastPrint > 100)
+  if (safetyFault)
   {
-    lastPrint = millis();
+    stopMotors();
+  }
+  else
+  {
+    float torqueCommandNm =
+      calculateLqrTorque();
+
+    float motorCommand =
+      torqueToSignedDuty(torqueCommandNm);
+
+    // Both wheels receive the same signed command.
+    // Motor inversion accounts for mirrored mounting.
+
+    writeMotors(
+      motorCommand,
+      motorCommand,
+      nowUs
+    );
+  }
+
+  // ------------------------------------------------------------------------
+  // SERIAL MONITOR
+  // ------------------------------------------------------------------------
+
+  if (millis() - lastPrintMs >= 100)
+  {
+    lastPrintMs = millis();
+
+    float pitchDeg =
+      pitchRad * RAD_TO_DEG_F;
+
+    float pitchRateDegS =
+      pitchRateRadS * RAD_TO_DEG_F;
+
+    float torque = safetyFault
+      ? 0.0f
+      : calculateLqrTorque();
+
+    float duty = safetyFault
+      ? 0.0f
+      : torqueToSignedDuty(torque);
 
     Serial.printf(
-      "tilt:%.2f phiDot:%.3f "
-      "torque:%.3f motor:%.3f "
-      "L:%.2f R:%.2f "
-      "dirL:%s dirR:%s "
-      "pos:%.3f orient:%.1f "
-      "step:%d dt_ms:%.1f\n",
+      "fault:%d "
+      "phi:%.4f rad (%.2f deg) "
+      "phiDot:%.4f rad/s "
+      "x:%.4f m "
+      "xDot:%.4f m/s "
+      "T:%.3f Nm "
+      "duty:%.3f\n",
 
-      tiltDeg,
-      phiDot,
-      torqueCommand,
-      motorDuty,
-      left,
-      right,
-      (left >= 0.0f) ? "FORWARD" : "REVERSE",
-      (right >= 0.0f) ? "FORWARD" : "REVERSE",
-      position,
-      orientation,
-      seqStep,
-      dt * 1000.0f
+      safetyFault ? 1 : 0,
+      pitchRad,
+      pitchDeg,
+      pitchRateRadS,
+      positionM,
+      linearVelocityMS,
+      torque,
+      duty
     );
   }
 }
