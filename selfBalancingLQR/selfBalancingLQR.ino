@@ -107,10 +107,10 @@ const float MIX_ALPHA = 0.45f;
 // Control law:
 // T = -(K1*x + K2*x_dot + K3*phi + K4*phi_dot)
 
-const float K1 = 0.3162f;
-const float K2 = 0.5092f;
-const float K3 = 9.6264f;
-const float K4 = 1.5299f;
+const float K1 = 0.5774f;
+const float K2 = 0.8770f;
+const float K3 = 10.2926f;
+const float K4 = 1.1052f;
 
 // Maximum combined torque of both wheels at full PWM
 const float MAX_TOTAL_WHEEL_TORQUE_NM = 4.94f;
